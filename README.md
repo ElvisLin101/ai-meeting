@@ -77,7 +77,9 @@
 
 **Plan-and-Execute（可选）**：复杂任务先由 planner 生成带 `depends_on` 的任务图，再按依赖并行执行；每个任务内部复用 ReAct（agent）、单次只读工具（tool）或纯文本推理（llm），最后统一合成。规划失败/不需要计划时自动回退线性 ReAct。配置见 `agent.plan.*`，任务图与结果持久化在 `agent_runs.plan_json`。
 
-**Replan 与重试（谨慎模式）**：任务失败或返回 `ReplanHint` 时，调度器在一批任务结束后统一评估，多个失败合并为一次 replan；计划修改只在轮次边界单线程串行应用，已完成任务冻结。diff 必须通过依赖/环/只读工具校验，并受 `max_replans` 和计划哈希震荡检测约束。每个任务有基于语义的 `idempotency_key`，同 key 的成功结果在本次 run 内复用；失败任务只有 `Retryable=true` 才重试（默认最多 2 次，指数退避），调用过有副作用工具的 agent 任务不会自动重试。
+**DAG 调度**：每个任务完成后立即更新下游入度，依赖满足的任务按入队顺序使用空闲并发槽，不必等待无关的慢任务。并行上限由 `agent.plan.max_parallel` 控制，区别于单步工具批调度。
+
+**Replan 与重试（谨慎模式）**：启用重规划时，收到失败或 `ReplanHint` 后，调度器停止新增就绪任务，等已入队和在途任务结束，再合并原因发起一次 replan；计划修改只在轮次边界单线程串行应用，已完成任务冻结。diff 必须通过依赖/环/只读工具校验，并受 `max_replans` 和计划哈希震荡检测约束。每个任务有基于语义的 `idempotency_key`，同 key 的成功结果在本次 run 内复用；失败任务只有 `Retryable=true` 才重试（默认最多 2 次，指数退避），调用过有副作用工具的 agent 任务不会自动重试。
 
 **前置路由**：不是每个请求都进 Plan。`services/agent/plan/router.go` 用规则打分（强多步信号、中信号、长度、多问号/多行加分；纯问候、明确要求直接回答、短且无强信号减分），只有 `score >= min_score` 才调用 planner。`agent.plan.mode=auto|always|never` 可强制开关；SSE 的 `route` 事件和返回的 `plan_mode` 字段会暴露本次选择。
 

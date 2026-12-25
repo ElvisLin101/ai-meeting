@@ -3,7 +3,6 @@ package plan
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 )
 
@@ -17,12 +16,12 @@ type RetryPolicy struct {
 	MaxBackoff  time.Duration
 }
 
-// Scheduler 执行任务图：按依赖分层、有界并行、失败向依赖方传播。
+// Scheduler 执行任务图：按完成事件释放下游、有界并行、失败向依赖方传播。
 //
 // 设计约束:
 //   - 计划修改只发生在轮次边界（RunRound 返回 NeedsReplan 后由上层串行处理），
 //     调度器内部不并发修改 Plan；
-//   - 同一批多个任务失败/hint 会合并成一次 replan 信号，避免每个任务各改一次；
+//   - 收到失败/hint 后冻结就绪队列的新增，排空已就绪和在途任务后统一 replan；
 //   - 幂等账本 + 任务级重试保证失败重试和 replan 重新加入时不重复执行；
 //   - 已完成任务在后续轮次冻结，不会再次执行。
 type Scheduler struct {
@@ -30,8 +29,7 @@ type Scheduler struct {
 	TaskTimeout time.Duration
 	RetryPolicy RetryPolicy
 	Ledger      *Ledger
-	// ReplanEnabled 为 true 时，一批任务结束后若出现失败/ReplanHint，
-	// RunRound 提前返回，让上层决定是否 replan。
+	// ReplanEnabled 控制 RunRound 是否在失败/ReplanHint 时请求重规划。
 	ReplanEnabled bool
 }
 
@@ -70,197 +68,116 @@ func (s *Scheduler) RunRound(ctx context.Context, p *Plan, prior map[string]Task
 		maxParallel = 2
 	}
 
-	var mu sync.Mutex
+	// 只有调度协程修改结果、入度和 FIFO 队列。worker 仅接收直接依赖的副本。
 	results := make(map[string]TaskResult, len(p.Tasks))
 	for id, r := range prior {
 		results[id] = r
 	}
-	setResult := func(r TaskResult) {
-		mu.Lock()
-		results[r.ID] = r
-		mu.Unlock()
-	}
-	snapshot := func() map[string]TaskResult {
-		mu.Lock()
-		defer mu.Unlock()
-		out := make(map[string]TaskResult, len(results))
-		for k, v := range results {
-			out[k] = v
-		}
-		return out
-	}
-
-	byID := make(map[string]Task, len(p.Tasks))
 	indeg := make(map[string]int, len(p.Tasks))
-	adj := make(map[string][]string, len(p.Tasks))
-	order := make([]string, 0, len(p.Tasks))
-	pending := make(map[string]bool, len(p.Tasks))
+	adj := make(map[string][]Task, len(p.Tasks))
+	ready := make([]Task, 0, len(p.Tasks))
 	for _, t := range p.Tasks {
-		byID[t.ID] = t
-		order = append(order, t.ID)
-		for _, dep := range t.DependsOn {
-			adj[dep] = append(adj[dep], t.ID)
+		if terminalStatus(prior[t.ID].Status) {
+			continue
 		}
-
-		priorResult, hasPrior := prior[t.ID]
-		if !hasPrior {
-			pending[t.ID] = true
-		} else {
-			switch priorResult.Status {
-			case StatusDone, StatusFailed, StatusSkipped, StatusCanceled:
-				// 本轮不再执行；失败任务由上层决定是否 replan/更新后清除结果。
-			default:
-				pending[t.ID] = true
-			}
-		}
-
-		// 只有「还没到终态」的依赖才计入入度；终态但非 done 的依赖会让下游
-		// 变成 ready，然后在依赖检查里被标 skipped。
 		for _, dep := range t.DependsOn {
-			switch prior[dep].Status {
-			case StatusDone, StatusFailed, StatusSkipped, StatusCanceled:
-			default:
+			if !terminalStatus(prior[dep].Status) {
+				adj[dep] = append(adj[dep], t)
 				indeg[t.ID]++
 			}
 		}
-	}
-
-	type readyItem struct {
-		task     Task
-		upstream map[string]TaskResult
-	}
-
-	for {
-		if ctx.Err() != nil {
-			break
+		if indeg[t.ID] == 0 {
+			ready = append(ready, t)
 		}
-		current := snapshot()
-		var ready []readyItem
-		for _, id := range order {
-			if !pending[id] || indeg[id] != 0 {
-				continue
+	}
+
+	var reasons []string
+	complete := func(r TaskResult) {
+		results[r.ID] = r
+		if s.ReplanEnabled {
+			switch {
+			case r.Status == StatusFailed:
+				reasons = append(reasons, fmt.Sprintf("task %s failed: %s", r.ID, r.Error))
+			case r.ReplanHint != "":
+				reasons = append(reasons, fmt.Sprintf("task %s requests replan: %s", r.ID, r.ReplanHint))
 			}
-			task := byID[id]
-			skip := false
+		}
+		if len(reasons) > 0 {
+			return // 未放行的下游留给下一轮，不能提前标记为终态。
+		}
+		for _, child := range adj[r.ID] {
+			indeg[child.ID]--
+			if indeg[child.ID] == 0 {
+				ready = append(ready, child)
+			}
+		}
+	}
+
+	finished := make(chan TaskResult, min(maxParallel, len(p.Tasks)))
+	running := 0
+	for {
+		for running < maxParallel && len(ready) > 0 && ctx.Err() == nil {
+			task := ready[0]
+			ready = ready[1:]
 			upstream := make(map[string]TaskResult, len(task.DependsOn))
 			for _, dep := range task.DependsOn {
-				r, ok := current[dep]
-				if !ok || r.Status != StatusDone {
-					skip = true
+				if results[dep].Status != StatusDone {
+					upstream = nil
 					break
 				}
-				upstream[dep] = r
+				upstream[dep] = results[dep]
 			}
-			if skip {
-				r := TaskResult{
-					ID: id, Status: StatusSkipped, Error: "依赖任务未成功完成",
+			if upstream == nil {
+				complete(TaskResult{
+					ID: task.ID, Status: StatusSkipped, Error: "依赖任务未成功完成",
 					IdempotencyKey: task.IdempotencyKey,
-				}
-				setResult(r)
-				current[id] = r
-				delete(pending, id)
-				for _, down := range adj[id] {
-					indeg[down]--
-				}
+				})
 				continue
 			}
-			ready = append(ready, readyItem{task: task, upstream: upstream})
-		}
-
-		if len(ready) == 0 {
-			if len(pending) == 0 {
-				break
-			}
-			// Validate 已排除环；这里兜底，避免死循环。
-			for _, id := range order {
-				if pending[id] {
-					setResult(TaskResult{ID: id, Status: StatusSkipped, Error: "计划无法继续"})
-					delete(pending, id)
-				}
-			}
-			break
-		}
-
-		sem := make(chan struct{}, maxParallel)
-		var wg sync.WaitGroup
-		for _, item := range ready {
-			item := item
-			wg.Add(1)
+			running++
 			go func() {
-				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						setResult(TaskResult{
-							ID: item.task.ID, Status: StatusFailed,
-							Error:          fmt.Sprintf("task panic: %v", r),
-							IdempotencyKey: item.task.IdempotencyKey,
-						})
-					}
-				}()
-				select {
-				case sem <- struct{}{}:
-				case <-ctx.Done():
-					setResult(TaskResult{
-						ID: item.task.ID, Status: StatusCanceled, Error: ctx.Err().Error(),
-						IdempotencyKey: item.task.IdempotencyKey,
-					})
-					return
-				}
-				defer func() { <-sem }()
-
 				taskCtx := ctx
 				var cancel context.CancelFunc
 				if s.TaskTimeout > 0 {
 					taskCtx, cancel = context.WithTimeout(ctx, s.TaskTimeout)
 					defer cancel()
 				}
-
-				res := s.executeTask(taskCtx, item.task, item.upstream, run)
-				setResult(res)
+				res := s.executeTask(taskCtx, task, upstream, run)
+				res.ID = task.ID // 账本复用的是执行结果，不是原节点的 ID。
+				finished <- res
 			}()
 		}
-		wg.Wait()
-
-		// replan 触发器：一批任务结束后统一评估，多个失败/hint 合并成一次。
-		if s.ReplanEnabled {
-			batch := snapshot()
-			var reasons []string
-			for _, item := range ready {
-				r := batch[item.task.ID]
-				switch {
-				case r.Status == StatusFailed:
-					reasons = append(reasons, fmt.Sprintf("task %s failed: %s", r.ID, r.Error))
-				case r.ReplanHint != "":
-					reasons = append(reasons, fmt.Sprintf("task %s requests replan: %s", r.ID, r.ReplanHint))
-				}
-			}
-			if len(reasons) > 0 {
-				return RoundResult{Results: batch, NeedsReplan: true, Reasons: reasons}
-			}
+		if running == 0 {
+			break
 		}
-
-		for _, item := range ready {
-			delete(pending, item.task.ID)
-			for _, down := range adj[item.task.ID] {
-				indeg[down]--
-			}
-		}
+		complete(<-finished)
+		running--
 	}
 
-	for _, id := range order {
-		if !pending[id] {
+	if len(reasons) > 0 && ctx.Err() == nil {
+		return RoundResult{Results: results, NeedsReplan: true, Reasons: reasons}
+	}
+	for _, task := range p.Tasks {
+		if terminalStatus(results[task.ID].Status) {
 			continue
 		}
 		st := StatusSkipped
-		msg := "未执行"
+		msg := "计划无法继续"
 		if ctx.Err() != nil {
 			st = StatusCanceled
 			msg = ctx.Err().Error()
 		}
-		setResult(TaskResult{ID: id, Status: st, Error: msg})
-		delete(pending, id)
+		results[task.ID] = TaskResult{ID: task.ID, Status: st, Error: msg, IdempotencyKey: task.IdempotencyKey}
 	}
-	return RoundResult{Results: snapshot()}
+	return RoundResult{Results: results}
+}
+
+func terminalStatus(st TaskStatus) bool {
+	switch st {
+	case StatusDone, StatusFailed, StatusSkipped, StatusCanceled:
+		return true
+	}
+	return false
 }
 
 // executeTask 在任务级预算内执行，按 Retryable 决定是否重试。

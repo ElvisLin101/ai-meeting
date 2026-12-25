@@ -102,6 +102,88 @@ func TestSchedulerFailureSkipsDependents(t *testing.T) {
 	}
 }
 
+func TestSchedulerReleasesChildBeforeUnrelatedTaskFinishes(t *testing.T) {
+	p := &Plan{Tasks: []Task{
+		agentTask("slow"), agentTask("fast"), agentTask("child", "fast"),
+		agentTask("join", "slow", "child"),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	childStarted := make(chan struct{})
+	s := Scheduler{MaxParallel: 2, ReplanEnabled: true}
+	out := s.Run(ctx, p, func(ctx context.Context, task Task, up map[string]TaskResult) TaskResult {
+		switch task.ID {
+		case "slow":
+			select {
+			case <-childStarted:
+			case <-ctx.Done():
+				t.Error("child blocked by unrelated slow task")
+			}
+		case "child":
+			if len(up) != 1 || up["fast"].Status != StatusDone {
+				t.Errorf("unexpected upstream: %+v", up)
+			}
+			close(childStarted)
+		case "join":
+			if up["slow"].Status != StatusDone || up["child"].Status != StatusDone {
+				t.Errorf("join ran early: %+v", up)
+			}
+		}
+		return TaskResult{Status: StatusDone}
+	})
+	if len(out) != len(p.Tasks) || out[3].Status != StatusDone {
+		t.Fatalf("incomplete graph: %+v", out)
+	}
+}
+
+func TestSchedulerReplanFreezesDescendantsAndCollectsReasons(t *testing.T) {
+	p := &Plan{Tasks: []Task{
+		agentTask("hint"), agentTask("failure"), agentTask("queued"),
+		agentTask("child", "hint"), agentTask("blocked", "failure"),
+	}}
+	s := Scheduler{MaxParallel: 2, ReplanEnabled: true}
+	rr := s.RunRound(context.Background(), p, nil, func(_ context.Context, task Task, _ map[string]TaskResult) TaskResult {
+		switch task.ID {
+		case "hint":
+			return TaskResult{Status: StatusDone, ReplanHint: "new evidence"}
+		case "failure":
+			return TaskResult{Status: StatusFailed, Error: "offline"}
+		case "queued":
+			return TaskResult{Status: StatusDone}
+		}
+		t.Errorf("premature execution: %s", task.ID)
+		return TaskResult{Status: StatusDone}
+	})
+	if !rr.NeedsReplan || len(rr.Reasons) != 2 || len(rr.Results) != 3 || rr.Results["queued"].Status != StatusDone {
+		t.Fatalf("unexpected replan boundary: %+v", rr)
+	}
+	s.ReplanEnabled = false
+	drain := s.RunRound(context.Background(), p, rr.Results, func(_ context.Context, task Task, _ map[string]TaskResult) TaskResult {
+		if task.ID != "child" {
+			t.Errorf("unexpected execution: %s", task.ID)
+		}
+		return TaskResult{Status: StatusDone}
+	})
+	if drain.Results["child"].Status != StatusDone || drain.Results["blocked"].Status != StatusSkipped {
+		t.Fatalf("unexpected drain: %+v", drain)
+	}
+}
+
+func TestSchedulerLedgerReuseReleasesBothEdges(t *testing.T) {
+	p := &Plan{Tasks: []Task{agentTask("a"), agentTask("b"), agentTask("join", "a", "b")}}
+	p.Tasks[0].IdempotencyKey = "same"
+	p.Tasks[1].IdempotencyKey = "same"
+	var calls atomic.Int32
+	s := Scheduler{MaxParallel: 2, Ledger: NewLedger()}
+	out := s.Run(context.Background(), p, func(_ context.Context, task Task, _ map[string]TaskResult) TaskResult {
+		calls.Add(1)
+		return TaskResult{ID: task.ID, Status: StatusDone}
+	})
+	if calls.Load() != 2 || len(out) != 3 || out[2].Status != StatusDone {
+		t.Fatalf("calls=%d results=%+v", calls.Load(), out)
+	}
+}
+
 func TestSchedulerCanceledContext(t *testing.T) {
 	p := &Plan{Tasks: []Task{agentTask("t1"), agentTask("t2")}}
 	ctx, cancel := context.WithCancel(context.Background())

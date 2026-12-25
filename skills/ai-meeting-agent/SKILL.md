@@ -85,7 +85,7 @@ description: 当需求涉及 Agent 会话、Agent Run、ReAct、工具批调度�
 
 - 入口: `services/agent/run/service.go` 在创建 run 后先调用 `services/agent/plan/service.go` 的 `Run`；返回 `nil` 表示本次不进入 plan 模式，回退线性 ReAct。
 - 规划: `services/agent/plan/planner.go`。`ShouldPlan` 用关键词/长度判断；`Plan` 调 `clients.CallConfiguredAIChat` 输出 JSON，并校验 id/依赖/环/任务数/工具只读。
-- 调度: `services/agent/plan/scheduler.go`。ready-set + 有界并行；依赖非 done → skipped；单任务失败不取消独立分支；支持单任务超时与 ctx 取消。
+- 调度: `services/agent/plan/scheduler.go`。单调度协程消费完成事件，按入度释放下游到 FIFO 就绪队列，有空闲并发槽即可执行，无需等待同层慢任务。依赖非 done → skipped；支持任务超时和 ctx 取消；复用账本结果时按当前节点 ID 推进依赖。
 - 执行: `services/agent/plan/service.go`。agent 任务用独立 ReAct loop；tool 任务只允许只读工具；llm 任务无工具单次推理；最后用空工具 loop 合成最终回答。
 - 超时: scheduler 对任务应用 `TaskTimeout`，`TotalTimeout` 当前只传给 synthesis loop；`Run` 未创建覆盖 planner/replanner/任务/合成的整体 timeout。agent 任务仍可调用有副作用工具，tool 任务只读约束不等于整个计划只读。
 - 事件: `route` / `plan_ready` / `plan_task_start` / `plan_task_done` / `plan_task_failed` / `plan_task_skipped` / `plan_replanned` / `plan_done`，复用 `services/agent/loop/loop.go` 的 `Event`。
@@ -93,7 +93,7 @@ description: 当需求涉及 Agent 会话、Agent Run、ReAct、工具批调度�
 - 路由配置: `agent.plan.mode`（auto/always/never）、`agent.plan.min_score`、`agent.plan.fast_path_runes`。规则是启发式的，边界请求可能欠/过触发；需要更准时可加 cheap classifier，但不要给每个请求都加一次模型调用。
 - 持久化: `agent_runs.plan_json` 保存任务图与每个任务的最终状态；plan 子任务的 step 同时写入 `agent_steps`，用 `task_id` 标识所属子任务（最终合成为 `synthesis`），`step_index` 由 run 级原子序号统一分配，避免并行任务/重试撞唯一键；重试会为同一 `task_id` 追加 step 行；详情接口同时返回 `plan_json` 和 `step_detail`。
 - Replan 安全机制:
-  - `services/agent/plan/scheduler.go` 的 `RunRound` 在一批任务结束后统一评估失败/hint，多个触发合并成一次；计划修改只发生在轮次边界，由 `services/agent/plan/service.go` 单线程串行应用，不存在并发改 Plan。
+  - `services/agent/plan/scheduler.go` 的 `RunRound` 开启 replan 时，收到首个失败/hint 后停止新增就绪任务，排空已入队及在途任务，合并触发原因；未放行的下游不标终态。`services/agent/plan/service.go` 仅在轮次返回后串行改图或关闭 replan 继续执行剩余任务。
   - `services/agent/plan/replanner.go` 只产出增量 `PlanDiff`（add/update/remove），不返回整张新计划；`ApplyDiff` 拒绝修改/删除已完成任务。
   - `PlanDiff` 必须再通过 `Validate`（依赖/环/任务数/只读工具）和计划哈希震荡检测；受 `agent.plan.max_replans` 限制。
   - 被 update/remove 的任务会清除旧结果；新增任务重新生成幂等 key。
